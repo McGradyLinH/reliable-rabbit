@@ -1,0 +1,40 @@
+name: reliable-rabbit
+services:
+  redis:
+    image: redis:7.4-alpine
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+  rabbitmq:
+    image: rabbitmq:4.2-management
+    hostname: rabbit-demo
+    restart: unless-stopped
+    environment:
+      RABBITMQ_DEFAULT_USER: publisher
+      RABBITMQ_DEFAULT_PASS: ${RABBIT_PASSWORD:?set RABBIT_PASSWORD}
+    volumes:
+      - rabbit-data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 5s
+      timeout: 10s
+      retries: 20
+  app:
+    image: ${APP_IMAGE:?set APP_IMAGE}
+    restart: unless-stopped
+    stop_grace_period: 75s
+    environment:
+      SPRING_DATA_REDIS_URL: redis://redis:6379
+      SPRING_RABBITMQ_HOST: rabbitmq
+      SPRING_RABBITMQ_USERNAME: publisher
+      SPRING_RABBITMQ_PASSWORD: ${RABBIT_PASSWORD:?set RABBIT_PASSWORD}
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - messages:/app/data
+volumes:
+  messages:
+  rabbit-data:

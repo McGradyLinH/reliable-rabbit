@@ -1,0 +1,104 @@
+name: Delivery
+on:
+  pull_request:
+  push:
+    branches: [main, develop]
+  workflow_dispatch:
+    inputs:
+      deploy:
+        description: Deploy this main build to the production runner
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build image and run Maven tests
+        run: docker build --progress=plain -t reliable-rabbit:ci .
+      - name: Test container stack
+        env:
+          APP_IMAGE: reliable-rabbit:ci
+          RABBIT_PASSWORD: ephemeral-ci-only
+        run: |
+          bash deploy.sh
+          url=http://127.0.0.1:8080/messages
+          id=$(curl -fsS -H 'Content-Type: text/plain' -d smoke "$url" | jq -er '.id')
+          for attempt in {1..30}; do
+            if curl -fsS "$url/$id" | jq -e '.sent and .received'; then exit 0; fi
+            sleep 1
+          done
+          exit 1
+      - name: Export tested image
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        run: docker save reliable-rabbit:ci -o image.tar
+      - uses: actions/upload-artifact@v4
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        with:
+          name: application
+          path: image.tar
+          if-no-files-found: error
+          retention-days: 3
+
+  publish:
+    needs: verify
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image: ${{ steps.push.outputs.image }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: application
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: push
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}:$GITHUB_SHA"
+          docker load -i image.tar
+          docker tag reliable-rabbit:ci "$image"
+          docker push "$image"
+          ref=$(docker inspect --format '{{index .RepoDigests 0}}' "$image")
+          [[ "$ref" == "${image%:*}@sha256:"* ]]
+          echo "image=$ref" >> "$GITHUB_OUTPUT"
+
+  deploy:
+    needs: publish
+    if: github.event_name == 'workflow_dispatch' && inputs.deploy && github.ref == 'refs/heads/main'
+    environment: production
+    concurrency: reliable-rabbit-production
+    runs-on: [self-hosted, linux, x64, rabbit-production]
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Pull verified release
+        env:
+          APP_IMAGE: ${{ needs.publish.outputs.image }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          export DOCKER_CONFIG=$(mktemp -d)
+          trap 'rm -rf "$DOCKER_CONFIG"' EXIT
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker pull "$APP_IMAGE"
+      - name: Deploy and check health
+        env:
+          APP_IMAGE: ${{ needs.publish.outputs.image }}
+          RABBIT_PASSWORD: ${{ secrets.RABBIT_PASSWORD }}
+        run: bash deploy.sh
